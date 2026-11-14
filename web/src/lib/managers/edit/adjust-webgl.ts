@@ -1,3 +1,4 @@
+import { buildToneBase, isToneV2Active } from './adjust-math';
 import { FRAGMENT_SHADER, VERTEX_SHADER } from './adjust-shader';
 
 export interface AdjustmentSliders {
@@ -119,6 +120,10 @@ type Uniforms = {
   u_maskSliders1: WebGLUniformLocation;
   u_maskBlackPoint: WebGLUniformLocation;
   brushSamplers: WebGLUniformLocation[];
+  u_toneVersion: WebGLUniformLocation;
+  u_toneBase: WebGLUniformLocation;
+  u_toneGridSize: WebGLUniformLocation;
+  u_toneRect: WebGLUniformLocation;
 };
 
 // Renderer-facing view of LensCorrectionManager state. Identity defaults are
@@ -140,8 +145,10 @@ export const LENS_CORRECTION_IDENTITY: LensCorrectionUniforms = {
   keystoneV: 0,
 };
 
-// Texture unit 0 is the source image; brush masks live at units [1, MAX_MASKS+1).
+// Texture unit 0 is the source image; brush masks live at units [1, MAX_MASKS+1); the tone v2
+// base layer sits right after them.
 const BRUSH_TEX_UNIT_BASE = 1;
+const TONE_BASE_TEX_UNIT = BRUSH_TEX_UNIT_BASE + MAX_MASKS;
 
 // Crop UV rect (u0, v0, u1, v1). Default is the full image (no crop).
 export type CropRect = { u0: number; v0: number; u1: number; v1: number };
@@ -185,6 +192,15 @@ export class AdjustGLRenderer {
   // Cache of the last-uploaded base64 string per slot so we don't re-decode +
   // re-upload the same PNG every frame. Cleared on slot reuse.
   private brushSrcCache: (string | null)[] = Array.from({ length: MAX_MASKS }, () => null);
+  // Tone v2 base layer (see tone-v2.ts). Built lazily from the preview image's pixels the first
+  // time a v2 tone slider is set, then reused while the slider moves (it doesn't depend on any
+  // slider). Rebuilt when the image or the crop changes.
+  private sourceImage: HTMLImageElement | ImageBitmap | null = null;
+  private toneTexture: WebGLTexture;
+  private toneKey: string | null = null;
+  private toneGridW = 0;
+  private toneGridH = 0;
+  private toneRect = [0, 0, 1, 1];
 
   constructor(canvas: HTMLCanvasElement) {
     const gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: false });
@@ -264,6 +280,22 @@ export class AdjustGLRenderer {
       this.brushTextures.push(bt);
     }
 
+    // Tone v2 base map: RG32F, read with texelFetch (no filtering) — starts as an empty 1×1.
+    const toneTex = gl.createTexture();
+    if (!toneTex) {
+      throw new Error('Failed to create tone base texture');
+    }
+    this.toneTexture = toneTex;
+    gl.activeTexture(gl.TEXTURE0 + TONE_BASE_TEX_UNIT);
+    gl.bindTexture(gl.TEXTURE_2D, toneTex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, 1, 1, 0, gl.RG, gl.FLOAT, new Float32Array(2));
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.activeTexture(gl.TEXTURE0);
+
     const brushSamplers: WebGLUniformLocation[] = [];
     for (let i = 0; i < MAX_MASKS; i++) {
       brushSamplers.push(requireLocation(gl, this.program, `u_brushMask${i}`));
@@ -297,7 +329,68 @@ export class AdjustGLRenderer {
       u_maskSliders1: requireLocation(gl, this.program, 'u_maskSliders1[0]'),
       u_maskBlackPoint: requireLocation(gl, this.program, 'u_maskBlackPoint[0]'),
       brushSamplers,
+      u_toneVersion: requireLocation(gl, this.program, 'u_toneVersion'),
+      u_toneBase: requireLocation(gl, this.program, 'u_toneBase'),
+      u_toneGridSize: requireLocation(gl, this.program, 'u_toneGridSize'),
+      u_toneRect: requireLocation(gl, this.program, 'u_toneRect'),
     };
+  }
+
+  // Build (or reuse) the tone v2 base layer for the image as the server sees it when it runs
+  // the adjust step: the crop region of the source. Lens correction is NOT applied here — the
+  // map is built on the uncorrected source and sampled at the source UV the shader reads from,
+  // which is close (the base is smooth) but not exact when lens correction is on.
+  private ensureToneBase(crop: CropRect): void {
+    const image = this.sourceImage;
+    if (!image) {
+      return;
+    }
+    const W = this.imageWidth;
+    const H = this.imageHeight;
+    const x0 = Math.min(W - 1, Math.max(0, Math.round(crop.u0 * W)));
+    const y0 = Math.min(H - 1, Math.max(0, Math.round(crop.v0 * H)));
+    const cw = Math.max(1, Math.min(W, Math.round(crop.u1 * W)) - x0);
+    const ch = Math.max(1, Math.min(H, Math.round(crop.v1 * H)) - y0);
+    const key = `${x0},${y0},${cw},${ch}`;
+    if (this.toneKey === key) {
+      return;
+    }
+    this.toneKey = key;
+    this.toneRect = [x0 / W, y0 / H, W / cw, H / ch];
+
+    let pixels: Uint8ClampedArray;
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = cw;
+      canvas.height = ch;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) {
+        throw new Error('2D canvas unavailable');
+      }
+      ctx.drawImage(image, x0, y0, cw, ch, 0, 0, cw, ch);
+      pixels = ctx.getImageData(0, 0, cw, ch).data;
+    } catch (error) {
+      // Unreadable pixels: no base map, so the shader uses each pixel's own lightness as its base.
+      console.warn('Tone v2 base layer unavailable; preview uses per-pixel lightness', error);
+      this.toneGridW = 0;
+      this.toneGridH = 0;
+      return;
+    }
+
+    const { map } = buildToneBase(pixels, cw, ch, 4);
+    const ab = new Float32Array(map.gw * map.gh * 2);
+    for (let i = 0; i < map.a.length; i++) {
+      ab[i * 2] = map.a[i];
+      ab[i * 2 + 1] = map.b[i];
+    }
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0 + TONE_BASE_TEX_UNIT);
+    gl.bindTexture(gl.TEXTURE_2D, this.toneTexture);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, map.gw, map.gh, 0, gl.RG, gl.FLOAT, ab);
+    gl.activeTexture(gl.TEXTURE0);
+    this.toneGridW = map.gw;
+    this.toneGridH = map.gh;
   }
 
   // Re-upload one brush mask's PNG into its texture slot. Decoding goes
@@ -344,6 +437,11 @@ export class AdjustGLRenderer {
     const h = 'naturalHeight' in image ? image.naturalHeight : image.height;
     this.imageWidth = w;
     this.imageHeight = h;
+    this.sourceImage = image;
+    this.toneKey = null;
+    this.toneGridW = 0;
+    this.toneGridH = 0;
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
@@ -380,8 +478,14 @@ export class AdjustGLRenderer {
     masks: LocalMask[],
     crop: CropRect = FULL_CROP,
     lens: LensCorrectionUniforms = LENS_CORRECTION_IDENTITY,
+    // Tone maths of the edit: 2 = tone v2, anything else = the original (v1) maths.
+    toneVersion = 1,
   ): void {
     const gl = this.gl;
+    const toneV2 = toneVersion === 2;
+    if (toneV2 && isToneV2Active(globals)) {
+      this.ensureToneBase(crop);
+    }
     const u = this.uniforms;
     const canvas = gl.canvas as HTMLCanvasElement;
 
@@ -487,6 +591,12 @@ export class AdjustGLRenderer {
       gl.bindTexture(gl.TEXTURE_2D, this.brushTextures[i]);
       gl.uniform1i(u.brushSamplers[i], BRUSH_TEX_UNIT_BASE + i);
     }
+    gl.activeTexture(gl.TEXTURE0 + TONE_BASE_TEX_UNIT);
+    gl.bindTexture(gl.TEXTURE_2D, this.toneTexture);
+    gl.uniform1i(u.u_toneBase, TONE_BASE_TEX_UNIT);
+    gl.uniform1i(u.u_toneVersion, toneV2 ? 2 : 1);
+    gl.uniform2i(u.u_toneGridSize, this.toneGridW, this.toneGridH);
+    gl.uniform4f(u.u_toneRect, this.toneRect[0], this.toneRect[1], this.toneRect[2], this.toneRect[3]);
     // Restore TEXTURE0 active so subsequent setImage calls don't surprise us.
     gl.activeTexture(gl.TEXTURE0);
 
@@ -514,6 +624,8 @@ export class AdjustGLRenderer {
   dispose(): void {
     const gl = this.gl;
     gl.deleteTexture(this.texture);
+    gl.deleteTexture(this.toneTexture);
+    this.sourceImage = null;
     for (const bt of this.brushTextures) {
       gl.deleteTexture(bt);
     }

@@ -126,7 +126,13 @@
     pendingRaf = requestAnimationFrame(() => {
       pendingRaf = null;
       if (renderer && imageLoaded) {
-        renderer.render(adjustManager.values, adjustManager.masks, cropRect, lensCorrectionManager.shaderUniforms);
+        renderer.render(
+          adjustManager.values,
+          adjustManager.masks,
+          cropRect,
+          lensCorrectionManager.shaderUniforms,
+          adjustManager.toneVersion,
+        );
       }
     });
   };
@@ -142,6 +148,7 @@
     void adjustManager.values.whitePoint;
     void adjustManager.values.blackPoint;
     void adjustManager.masks;
+    void adjustManager.toneVersion;
     void lensCorrectionManager.state.distortionStrength;
     void lensCorrectionManager.state.keystoneH;
     void lensCorrectionManager.state.keystoneV;
@@ -193,26 +200,14 @@
 </script>
 
 <div bind:this={outerEl} class="relative flex h-full w-full items-center justify-center">
-  <div
-    class="relative"
-    style="width: {fittedWidth}px; height: {fittedHeight}px;"
-  >
-    <canvas
-      bind:this={canvas}
-      class="absolute inset-0 h-full w-full"
-      aria-label="Adjust preview"
-    ></canvas>
+  <div class="relative" style="width: {fittedWidth}px; height: {fittedHeight}px;">
+    <canvas bind:this={canvas} class="absolute inset-0 h-full w-full" aria-label="Adjust preview"></canvas>
     {#if editManager.showOriginal && compareSrc}
       <!-- Hold-to-compare overlay: shows the saved (server-rendered) preview
            at exactly the same fitted dimensions as the WebGL canvas. Confined
            to the canvas area so the surrounding UI (rotation dial, sidebar)
            doesn't shift when the user holds the eye button. -->
-      <img
-        src={compareSrc}
-        alt="Saved version"
-        class="absolute inset-0 h-full w-full object-fill"
-        draggable="false"
-      />
+      <img src={compareSrc} alt="Saved version" class="absolute inset-0 h-full w-full object-fill" draggable="false" />
     {/if}
     {#if children}
       {@render children()}

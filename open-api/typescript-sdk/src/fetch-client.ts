@@ -1063,6 +1063,8 @@ export type AdjustParameters = {
     shadows: number;
     /** Tint adjustment, green vs magenta (-1 to 1, 0 = no change) */
     tint: number;
+    /** Tone maths version (1 = original, 2 = local highlights/shadows) */
+    toneVersion?: number;
     /** Warmth / color temperature adjustment (-1 to 1, 0 = no change) */
     warmth: number;
     /** White point adjustment (-1 to 1, 0 = no change) */

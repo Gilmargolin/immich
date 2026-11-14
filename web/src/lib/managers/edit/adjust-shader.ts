@@ -1,9 +1,11 @@
 // Vertex + fragment shader for the live adjust preview.
 //
-// IMPORTANT: keep the math in lockstep with `applyAdjustments` in
-// `server/src/repositories/media.repository.ts`. If you change a formula
-// here, update the server copy too — otherwise the preview drifts from
-// what `save` produces and users see the photo "jump" on save.
+// IMPORTANT: keep the math in lockstep with `applyAdjustments` (tone v1) and
+// `applyAdjustmentsV2Raw` (tone v2, `u_toneVersion == 2`) in
+// `server/src/repositories/media.repository.ts`, and with the TS references in
+// adjust-math.ts / tone-v2.ts. If you change a formula here, update the server
+// copy too — otherwise the preview drifts from what `save` produces and users
+// see the photo "jump" on save.
 //
 // This is GLSL ES 3.00 (WebGL 2). Branchless where it would help; explicit
 // `if` blocks where the ops are expensive enough that gating them helps.
@@ -75,6 +77,20 @@ uniform float u_highlights;
 uniform float u_shadows;
 uniform float u_whitePoint;
 uniform float u_blackPoint;
+
+// Tone engine: 1 = original maths (also when the edit has no toneVersion), 2 = tone v2
+// (see tone-v2.ts). v1 output is unchanged by anything below that is gated on v2.
+uniform int u_toneVersion;
+// Tone v2 base layer: guided-filter coefficients (a, b) on the grid, RG32F, row 0 = TOP row of
+// the image. Read with texelFetch and bilinear-interpolated by hand (sampleGrid in tone-v2.ts),
+// so it needs no float-linear filtering extension and matches the server's maths exactly.
+// highp: the default sampler precision in fragment shaders is lowp.
+uniform highp sampler2D u_toneBase;
+// (gw, gh) of the base map; (0, 0) = no base map (pixels unreadable) → the base falls back to
+// the pixel's own lightness.
+uniform ivec2 u_toneGridSize;
+// The image region the base map was built from, in top-down source UV: (x0, y0, 1/w, 1/h).
+uniform vec4 u_toneRect;
 
 // Local masks
 const int MAX_MASKS = 8;
@@ -183,6 +199,113 @@ vec3 applySliders(
   return rgb;
 }
 
+// ---- Tone v2. Mirrors tone-v2.ts (encodeLightness, decodeLightness, sampleGrid/baseAt,
+// exposedBase, toneCurve, applyTone, compressGamut) and applyAdjustmentsV2Raw. ----
+
+float luminanceOf(vec3 c) {
+  return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+const float SLOPE_ABOVE_ONE = 1.055 / 2.4;
+
+float encodeLightness(float y) {
+  if (y <= 0.0) return 0.0;
+  if (y <= 0.0031308) return 12.92 * y;
+  if (y <= 1.0) return 1.055 * pow(y, 1.0 / 2.4) - 0.055;
+  return 1.0 + (y - 1.0) * SLOPE_ABOVE_ONE;
+}
+
+float decodeLightness(float p) {
+  if (p <= 0.0) return 0.0;
+  if (p <= 0.04045) return p / 12.92;
+  if (p <= 1.0) return pow((p + 0.055) / 1.055, 2.4);
+  return 1.0 + (p - 1.0) / SLOPE_ABOVE_ONE;
+}
+
+// Base (broad light) before exposure at source UV uv (texture space, Y up), given the source
+// pixel's lightness p0: bilinear(a)·p0 + bilinear(b), pixel centres aligned as sampleGrid.
+float toneBaseAt(vec2 uv, float p0) {
+  if (u_toneGridSize.x <= 0 || u_toneGridSize.y <= 0) {
+    return p0;
+  }
+  vec2 gs = vec2(u_toneGridSize);
+  // Fraction across the base map's region, top-down (= (x + 0.5) / width on the server).
+  vec2 f = (vec2(uv.x, 1.0 - uv.y) - u_toneRect.xy) * u_toneRect.zw;
+  vec2 g = clamp(f * gs - 0.5, vec2(0.0), gs - 1.0);
+  ivec2 i0 = ivec2(floor(g));
+  ivec2 i1 = min(i0 + 1, u_toneGridSize - 1);
+  vec2 t = g - vec2(i0);
+  vec2 c00 = texelFetch(u_toneBase, i0, 0).rg;
+  vec2 c10 = texelFetch(u_toneBase, ivec2(i1.x, i0.y), 0).rg;
+  vec2 c01 = texelFetch(u_toneBase, ivec2(i0.x, i1.y), 0).rg;
+  vec2 c11 = texelFetch(u_toneBase, i1, 0).rg;
+  vec2 top = c00 * (1.0 - t.x) + c10 * t.x;
+  vec2 bottom = c01 * (1.0 - t.x) + c11 * t.x;
+  vec2 ab = top * (1.0 - t.y) + bottom * t.y;
+  return ab.x * p0 + ab.y;
+}
+
+const float SHADOW_PEAK = 0.056652;
+const float HIGHLIGHT_PEAK = 0.043295;
+
+// Perceptual lightness p with base q → new lightness (global tone sliders).
+float toneCurve(float p, float q) {
+  float qc = clamp(q, 0.0, 1.0);
+  float inv = 1.0 - qc;
+  float outP = p;
+  if (u_shadows != 0.0) {
+    float inv2 = inv * inv;
+    outP += (0.25 * u_shadows * qc * inv2 * inv2 * inv2) / SHADOW_PEAK;
+  }
+  if (u_highlights != 0.0) {
+    float q2 = qc * qc;
+    float q4 = q2 * q2;
+    outP += (0.25 * u_highlights * q4 * q4 * inv) / HIGHLIGHT_PEAK;
+  }
+  if (u_whitePoint != 0.0 || u_blackPoint != 0.0) {
+    float c = clamp(outP, 0.0, 1.0);
+    outP += 0.15 * u_whitePoint * c * c * c + 0.15 * u_blackPoint * (1.0 - c) * (1.0 - c) * (1.0 - c);
+  }
+  if (u_contrast != 0.0) {
+    float d = clamp(outP, 0.0, 1.0);
+    outP += u_contrast * 2.0 * (outP - 0.5) * d * (1.0 - d);
+  }
+  return outP;
+}
+
+// Global sliders, tone v2: WB + exposure (v1 code) → tone → saturation (v1).
+// src = the source pixel in linear light, uv = its source texture UV.
+vec3 applyGlobalsV2(vec3 src, vec2 uv) {
+  vec3 rgb = applySliders(src, u_brightness, 0.0, 0.0, u_warmth, u_tint, 0.0, 0.0, 0.0, 0.0);
+  if (u_highlights != 0.0 || u_shadows != 0.0 || u_whitePoint != 0.0 || u_blackPoint != 0.0 || u_contrast != 0.0) {
+    float q0 = toneBaseAt(uv, encodeLightness(luminanceOf(src)));
+    float exposureMult = u_brightness == 0.0 ? 1.0 : pow(2.0, u_brightness * 2.0);
+    float q = exposureMult == 1.0 ? q0 : encodeLightness(decodeLightness(q0) * exposureMult);
+    float y = luminanceOf(rgb);
+    float y2 = decodeLightness(toneCurve(encodeLightness(y), q));
+    if (y > 1e-4) {
+      rgb *= y2 / y;
+    } else {
+      rgb += vec3(y2 - y);
+    }
+  }
+  if (u_saturation != 0.0) {
+    float y = luminanceOf(rgb);
+    rgb = vec3(y) + (rgb - vec3(y)) * (1.0 + u_saturation);
+  }
+  return rgb;
+}
+
+// Pulls a colour past white back toward its own grey, keeping hue, instead of clipping.
+vec3 compressGamut(vec3 c) {
+  float m = max(c.r, max(c.g, c.b));
+  if (m <= 1.0) return c;
+  float y = luminanceOf(c);
+  if (y >= 1.0) return vec3(1.0);
+  float t = (1.0 - y) / (m - y);
+  return vec3(y) + (c - vec3(y)) * t;
+}
+
 // Sample the brush-mask texture for slot idx at normalized UV. GLSL ES 3.00
 // disallows indexing a sampler array by a non-constant; an explicit if-chain
 // is the standard workaround. Only the red channel (greyscale upload).
@@ -288,11 +411,15 @@ void main() {
   vec4 srcRgba = texture(u_image, uv);
   vec3 lin = srgbToLinear(srcRgba.rgb);
 
-  lin = applySliders(
-    lin,
-    u_brightness, u_contrast, u_saturation, u_warmth,
-    u_tint, u_highlights, u_shadows, u_whitePoint, u_blackPoint
-  );
+  if (u_toneVersion == 2) {
+    lin = applyGlobalsV2(lin, uv);
+  } else {
+    lin = applySliders(
+      lin,
+      u_brightness, u_contrast, u_saturation, u_warmth,
+      u_tint, u_highlights, u_shadows, u_whitePoint, u_blackPoint
+    );
+  }
 
   // v_texCoord runs (0,0) at the BOTTOM-left of the canvas (WebGL Y-up
   // convention) while the mask DTO and SVG overlay use Y top-to-bottom
@@ -324,6 +451,9 @@ void main() {
     }
   }
 
+  if (u_toneVersion == 2) {
+    lin = compressGamut(lin);
+  }
   outColor = vec4(linearToSrgb(lin), srcRgba.a);
 }
 `;

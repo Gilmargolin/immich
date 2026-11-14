@@ -79,6 +79,7 @@
           adjustManager.masks,
           FULL_CROP,
           lensCorrectionManager.shaderUniforms,
+          adjustManager.toneVersion,
         );
       }
     });
@@ -95,6 +96,7 @@
     void adjustManager.values.whitePoint;
     void adjustManager.values.blackPoint;
     void adjustManager.masks;
+    void adjustManager.toneVersion;
     void lensCorrectionManager.state.distortionStrength;
     void lensCorrectionManager.state.keystoneH;
     void lensCorrectionManager.state.keystoneV;
@@ -147,7 +149,7 @@
    * bleeds outside the image box even for portrait photos in a wide viewport.
    */
   let imageScale = $derived.by(() => {
-    const theta = Math.abs(transformManager.freeRotation * Math.PI / 180);
+    const theta = Math.abs((transformManager.freeRotation * Math.PI) / 180);
     if (theta === 0) return 1;
     // Read cropImageSize ($state), not imgElement.width directly — the
     // native `.width` property is not reactive, so when an asset is
@@ -189,7 +191,6 @@
     return transforms.join(' ');
   });
 
-
   $effect(() => {
     if (!canvasContainer) {
       return;
@@ -230,9 +231,7 @@
   // With style:property={value} directives Svelte manages each property
   // independently, so width/height set by applyImageSize coexists with
   // the reactive transform/transition without being clobbered.
-  let cropTransition = $derived(
-    transformManager.isInteracting ? 'none' : 'transform 0.3s ease',
-  );
+  let cropTransition = $derived(transformManager.isInteracting ? 'none' : 'transform 0.3s ease');
   let cropTransform = $derived.by(() => {
     const rotation = transformManager.imageRotation;
     const zoom = transformManager.freeRotation !== 0 ? 1 : transformManager.cropZoom;
@@ -320,11 +319,7 @@
       aria-label="Crop area"
       type="button"
     >
-      <canvas
-        bind:this={cropCanvasEl}
-        aria-label={$t('editor')}
-        style:transform={imageTransform || undefined}
-      ></canvas>
+      <canvas bind:this={cropCanvasEl} aria-label={$t('editor')} style:transform={imageTransform || undefined}></canvas>
       <div
         class={`${showGrid ? 'resizing' : ''} crop-frame`}
         bind:this={transformManager.cropFrame}
@@ -344,12 +339,7 @@
     {#if editManager.showOriginal}
       <!-- Hold-to-compare overlay confined to crop-viewport so the rotation
            dial below stays visible and the layout doesn't shift. -->
-      <img
-        src={savedSrc}
-        alt="Saved version"
-        class="compare-overlay"
-        draggable="false"
-      />
+      <img src={savedSrc} alt="Saved version" class="compare-overlay" draggable="false" />
     {/if}
   </div>
 

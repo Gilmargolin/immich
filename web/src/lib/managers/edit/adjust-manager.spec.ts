@@ -1,4 +1,6 @@
-import { AdjustManager } from '$lib/managers/edit/adjust-manager.svelte';
+import { AdjustManager, type AdjustParametersWithMasks } from '$lib/managers/edit/adjust-manager.svelte';
+import type { EditAction } from '$lib/managers/edit/edit-manager.svelte';
+import type { AssetResponseDto } from '@immich/sdk';
 
 describe('AdjustManager', () => {
   let sut: AdjustManager;
@@ -96,8 +98,68 @@ describe('AdjustManager', () => {
           shadows: 0,
           whitePoint: 0,
           blackPoint: 0,
+          toneVersion: 2,
         },
       });
+    });
+  });
+
+  describe('toneVersion', () => {
+    const sliders = {
+      brightness: 0.3,
+      contrast: 0,
+      saturation: 0,
+      warmth: 0,
+      tint: 0,
+      highlights: -0.2,
+      shadows: 0.4,
+      whitePoint: 0,
+      blackPoint: 0,
+    };
+    const asset = {} as AssetResponseDto;
+    const adjustEdit = (parameters: AdjustParametersWithMasks) =>
+      ({ action: 'adjust', parameters }) as unknown as EditAction;
+
+    it('new edits use tone v2', () => {
+      expect(sut.toneVersion).toBe(2);
+      sut.setValue('shadows', 0.5);
+      expect(sut.edits[0].parameters).toMatchObject({ shadows: 0.5, toneVersion: 2 });
+    });
+
+    it('an edit saved without toneVersion keeps the original maths, and saves without it', async () => {
+      await sut.onActivate(asset, [adjustEdit({ ...sliders })]);
+      expect(sut.toneVersion).toBe(1);
+      expect(sut.values).toEqual(sliders);
+      expect(sut.hasChanges).toBe(false);
+      sut.setValue('shadows', 0.5);
+      expect(sut.edits[0].parameters).not.toHaveProperty('toneVersion');
+    });
+
+    it('an explicit toneVersion 1 stays on the original maths', async () => {
+      await sut.onActivate(asset, [adjustEdit({ ...sliders, toneVersion: 1 })]);
+      expect(sut.toneVersion).toBe(1);
+      expect(sut.edits[0].parameters).not.toHaveProperty('toneVersion');
+    });
+
+    it('a tone v2 edit round-trips with toneVersion 2 (not leaking into the slider values)', async () => {
+      await sut.onActivate(asset, [adjustEdit({ ...sliders, toneVersion: 2 })]);
+      expect(sut.toneVersion).toBe(2);
+      expect(sut.values).toEqual(sliders);
+      expect(sut.hasChanges).toBe(false);
+      expect(sut.edits).toEqual([{ action: 'adjust', parameters: { ...sliders, toneVersion: 2 } }]);
+    });
+
+    it('opening a photo with no adjust edit after a v1 one starts a v2 edit', async () => {
+      await sut.onActivate(asset, [adjustEdit({ ...sliders })]);
+      await sut.onActivate(asset, []);
+      expect(sut.toneVersion).toBe(2);
+    });
+
+    it('reset starts over with tone v2', async () => {
+      await sut.onActivate(asset, [adjustEdit({ ...sliders })]);
+      await sut.resetAllChanges();
+      expect(sut.toneVersion).toBe(2);
+      expect(sut.hasChanges).toBe(false);
     });
   });
 

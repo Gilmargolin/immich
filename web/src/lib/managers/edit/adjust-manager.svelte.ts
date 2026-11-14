@@ -28,6 +28,12 @@ const defaultValues: AdjustmentValues = {
   blackPoint: 0,
 };
 
+// Tone maths an adjust edit renders with on the server (AdjustParameters.toneVersion). Edits
+// saved before tone v2 have no toneVersion and keep the original maths (1); new edits use 2.
+export const NEW_EDIT_TONE_VERSION = 2;
+
+export type AdjustParametersWithMasks = AdjustmentValues & { masks?: LocalMask[]; toneVersion?: number };
+
 const slidersActive = (v: AdjustmentValues): boolean =>
   v.brightness !== 0 ||
   v.contrast !== 0 ||
@@ -136,6 +142,10 @@ export class AdjustManager implements EditToolManager {
   // so the red overlay no longer auto-hides when the user just selects a
   // mask to adjust its sliders — the eye is the dedicated control.
   maskHidden = $state(new Map<number, boolean>());
+  // Which tone maths the edit uses (and the live preview renders with): kept from a loaded
+  // edit (absent = 1) so existing edits look unchanged; NEW_EDIT_TONE_VERSION otherwise.
+  toneVersion = $state(NEW_EDIT_TONE_VERSION);
+  private initialToneVersion = $state(NEW_EDIT_TONE_VERSION);
   private initialValues = $state<AdjustmentValues>({ ...defaultValues });
   private initialMasks = $state<LocalMask[]>([]);
 
@@ -158,6 +168,7 @@ export class AdjustManager implements EditToolManager {
       this.values.shadows !== this.initialValues.shadows ||
       this.values.whitePoint !== this.initialValues.whitePoint ||
       this.values.blackPoint !== this.initialValues.blackPoint ||
+      this.toneVersion !== this.initialToneVersion ||
       JSON.stringify(this.masks) !== JSON.stringify(this.initialMasks),
   );
 
@@ -168,9 +179,13 @@ export class AdjustManager implements EditToolManager {
       return [];
     }
 
-    const parameters: AdjustmentValues & { masks?: LocalMask[] } = { ...this.values };
+    const parameters: AdjustParametersWithMasks = { ...this.values };
     if (this.masks.length > 0) {
       parameters.masks = [...this.masks];
+    }
+    // v1 is the server's default, so it is left out (as edits saved before v2 had it).
+    if (this.toneVersion !== 1) {
+      parameters.toneVersion = this.toneVersion;
     }
 
     return [{ action: 'adjust' as const, parameters }];
@@ -261,17 +276,21 @@ export class AdjustManager implements EditToolManager {
     this.maskHidden = new Map();
     const adjustEdit = edits.find((edit) => edit.action === 'adjust');
     if (adjustEdit) {
-      const params = adjustEdit.parameters as AdjustmentValues & { masks?: LocalMask[] };
-      const { masks, ...sliders } = params;
+      const params = adjustEdit.parameters as AdjustParametersWithMasks;
+      const { masks, toneVersion, ...sliders } = params;
       this.values = { ...sliders };
       this.initialValues = { ...sliders };
       this.masks = masks ? [...masks] : [];
       this.initialMasks = masks ? [...masks] : [];
+      this.toneVersion = toneVersion ?? 1;
+      this.initialToneVersion = this.toneVersion;
     } else {
       this.values = { ...defaultValues };
       this.initialValues = { ...defaultValues };
       this.masks = [];
       this.initialMasks = [];
+      this.toneVersion = NEW_EDIT_TONE_VERSION;
+      this.initialToneVersion = NEW_EDIT_TONE_VERSION;
     }
     // Default any pre-existing masks to hidden — only freshly-created masks
     // auto-show.
@@ -293,6 +312,9 @@ export class AdjustManager implements EditToolManager {
     this.initialValues = { ...defaultValues };
     this.masks = [];
     this.initialMasks = [];
+    // Reset clears the adjust edit entirely, so whatever is dialled in next is a new edit.
+    this.toneVersion = NEW_EDIT_TONE_VERSION;
+    this.initialToneVersion = NEW_EDIT_TONE_VERSION;
     this.selectedMaskIndex = null;
     this.editingMaskIndex = null;
     this.pendingMaskKind = null;
@@ -482,13 +504,7 @@ export class AdjustManager implements EditToolManager {
   // endpoint, and on success add the returned silhouette as a brush mask.
   // Sets/clears segmentInFlight and segmentError so the UI can render
   // appropriate feedback during the ~1 s server round-trip.
-  async commitDrawnSubjectBox(
-    assetId: string,
-    x0: number,
-    y0: number,
-    x1: number,
-    y1: number,
-  ): Promise<void> {
+  async commitDrawnSubjectBox(assetId: string, x0: number, y0: number, x1: number, y1: number): Promise<void> {
     if (this.pendingMaskKind !== 'subject-box') {
       return;
     }
@@ -563,7 +579,7 @@ export class AdjustManager implements EditToolManager {
     // Reindex the smart-mask caches: drop the removed entry and shift
     // everything above it down by one so the Maps stay in sync with the
     // new array indices.
-    const reindex = <T,>(src: Map<number, T>): Map<number, T> => {
+    const reindex = <T>(src: Map<number, T>): Map<number, T> => {
       const out = new Map<number, T>();
       for (const [k, v] of src) {
         if (k === index) {
@@ -603,9 +619,7 @@ export class AdjustManager implements EditToolManager {
       return;
     }
     if (mask.kind === 'radial') {
-      this.masks = this.masks.map((m, i) =>
-        i === index && m.kind === 'radial' ? { ...m, invert: !m.invert } : m,
-      );
+      this.masks = this.masks.map((m, i) => (i === index && m.kind === 'radial' ? { ...m, invert: !m.invert } : m));
       return;
     }
     if (mask.kind === 'brush') {
@@ -656,9 +670,7 @@ export class AdjustManager implements EditToolManager {
 
   setLumFeather(index: number, feather: number): void {
     const f = Math.min(0.5, Math.max(0.01, feather));
-    this.masks = this.masks.map((m, i) =>
-      i === index ? ({ ...m, lumFeather: f } as LocalMask) : m,
-    );
+    this.masks = this.masks.map((m, i) => (i === index ? ({ ...m, lumFeather: f } as LocalMask) : m));
   }
 
   selectMask(index: number | null): void {

@@ -15722,6 +15722,12 @@
             "minimum": -1,
             "type": "number"
           },
+          "toneVersion": {
+            "description": "Tone maths version (1 = original, 2 = local highlights/shadows)",
+            "maximum": 2,
+            "minimum": 1,
+            "type": "number"
+          },
           "warmth": {
             "description": "Warmth / color temperature adjustment (-1 to 1, 0 = no change)",
             "maximum": 1,

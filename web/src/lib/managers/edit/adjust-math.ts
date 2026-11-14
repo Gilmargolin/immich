@@ -18,6 +18,19 @@
 // piecewise transfer function, and outputs converted back the same way.
 
 import { BRUSH_MASK_RESOLUTION, type AdjustmentSliders, type LocalMask } from './adjust-webgl';
+import {
+  applyTone,
+  baseMapFromGrid,
+  compressGamut,
+  downsample,
+  encodeLightness,
+  exposedBase,
+  gridSize,
+  isToneActive,
+  luminance,
+  type BaseMap,
+  type ToneSliders,
+} from './tone-v2';
 
 const SRGB_TO_LINEAR_LUT = ((): Float32Array => {
   const lut = new Float32Array(256);
@@ -265,7 +278,26 @@ export const applyAdjustToPixel = (
   };
 
   rgb = applySliders(rgb, globals);
+  rgb = applyMasks(rgb, masks, px, py, width, height, brushBuffers);
 
+  return {
+    r: linearToSrgb8(rgb.r),
+    g: linearToSrgb8(rgb.g),
+    b: linearToSrgb8(rgb.b),
+  };
+};
+
+// Layer the local masks onto a linear-light pixel, in order (same maths for tone v1 and v2).
+const applyMasks = (
+  input: RgbLinear,
+  masks: LocalMask[],
+  px: number,
+  py: number,
+  width: number,
+  height: number,
+  brushBuffers?: (BrushMaskBuffer | null | undefined)[],
+): RgbLinear => {
+  let rgb = input;
   for (let i = 0; i < masks.length; i++) {
     const mask = masks[i];
     let w = maskWeight(mask, px, py, width, height, brushBuffers?.[i]);
@@ -289,7 +321,83 @@ export const applyAdjustToPixel = (
       };
     }
   }
+  return rgb;
+};
 
+// ---- Tone v2 (adjust edits saved with `toneVersion: 2`) ----
+//
+// Mirrors applyAdjustmentsV2Raw in server/src/repositories/media.repository.ts, using the
+// maths in ./tone-v2.ts (a verbatim copy of server/src/utils/tone-v2.ts). Per pixel:
+//   white balance → exposure (v1 code) → tone (local highlights/shadows on the base layer,
+//   whites/blacks/contrast on perceptual lightness) → saturation (v1) → masks (v1 maths)
+//   → compressGamut → sRGB.
+// The shader (adjust-shader.ts) mirrors this line for line when u_toneVersion == 2.
+
+export const toneSlidersOf = (s: AdjustmentSliders): ToneSliders => ({
+  highlights: s.highlights,
+  shadows: s.shadows,
+  whitePoint: s.whitePoint,
+  blackPoint: s.blackPoint,
+  contrast: s.contrast,
+});
+
+export const isToneV2Active = (s: AdjustmentSliders): boolean => isToneActive(toneSlidersOf(s));
+
+/**
+ * The tone-v2 base layer for an 8-bit sRGB image (RGB or RGBA, row-major, top row first), worked
+ * out once per image: the source lightness P0 of every pixel, and the guided-filter coefficients
+ * on the grid. The base at a pixel is then `baseAt(map, x, y, lightness[y * width + x])`.
+ */
+export const buildToneBase = (
+  data: ArrayLike<number>,
+  width: number,
+  height: number,
+  channels: number,
+): { map: BaseMap; lightness: Float32Array } => {
+  const lightness = new Float32Array(width * height);
+  for (let i = 0, p = 0; p < lightness.length; i += channels, p++) {
+    lightness[p] = encodeLightness(
+      luminance(SRGB_TO_LINEAR_LUT[data[i]], SRGB_TO_LINEAR_LUT[data[i + 1]], SRGB_TO_LINEAR_LUT[data[i + 2]]),
+    );
+  }
+  const { gw, gh } = gridSize(width, height);
+  return { map: baseMapFromGrid(downsample(lightness, width, height, gw, gh), gw, gh, width, height), lightness };
+};
+
+/**
+ * Tone v2 for one sRGB byte triple. `base` is the pixel's base before exposure
+ * (`baseAt(map, px, py, p0)` from buildToneBase); it is only read when a tone slider is set.
+ */
+export const applyAdjustToPixelV2 = (
+  rByte: number,
+  gByte: number,
+  bByte: number,
+  globals: AdjustmentSliders,
+  masks: LocalMask[],
+  px: number,
+  py: number,
+  width: number,
+  height: number,
+  base: number,
+  brushBuffers?: (BrushMaskBuffer | null | undefined)[],
+): { r: number; g: number; b: number } => {
+  // White balance and exposure only; tone and saturation come separately in v2.
+  let rgb = applySliders(
+    { r: SRGB_TO_LINEAR_LUT[rByte], g: SRGB_TO_LINEAR_LUT[gByte], b: SRGB_TO_LINEAR_LUT[bByte] },
+    { ...globals, highlights: 0, shadows: 0, whitePoint: 0, blackPoint: 0, contrast: 0, saturation: 0 },
+  );
+  const tone = toneSlidersOf(globals);
+  if (isToneActive(tone)) {
+    const exposureMult = globals.brightness === 0 ? 1 : Math.pow(2, globals.brightness * 2);
+    applyTone(rgb, exposedBase(base, exposureMult), tone);
+  }
+  if (globals.saturation !== 0) {
+    const satMult = 1 + globals.saturation;
+    const y = luminance(rgb.r, rgb.g, rgb.b);
+    rgb = { r: y + (rgb.r - y) * satMult, g: y + (rgb.g - y) * satMult, b: y + (rgb.b - y) * satMult };
+  }
+  rgb = applyMasks(rgb, masks, px, py, width, height, brushBuffers);
+  compressGamut(rgb);
   return {
     r: linearToSrgb8(rgb.r),
     g: linearToSrgb8(rgb.g),
