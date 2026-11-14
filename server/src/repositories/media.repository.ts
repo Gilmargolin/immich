@@ -28,6 +28,18 @@ import {
   VideoInfo,
 } from 'src/types';
 import { handlePromiseError } from 'src/utils/misc';
+import {
+  applyTone,
+  baseAt,
+  baseMapFromGrid,
+  compressGamut,
+  downsample,
+  encodeLightness,
+  exposedBase,
+  gridSize,
+  isToneActive,
+  luminance,
+} from 'src/utils/tone-v2';
 import { createAffineMatrix } from 'src/utils/transform';
 
 const probe = (input: string, options: string[]): Promise<FfprobeData> =>
@@ -436,6 +448,9 @@ const applyAdjustments = async (pipeline: sharp.Sharp, params: AdjustParameters)
   if (channels < 3) {
     return sharp(data, { raw: { width, height, channels } });
   }
+  if (params.toneVersion === 2) {
+    return applyAdjustmentsV2(data, width, height, channels, params);
+  }
 
   const globalSliders = precomputeSliders(params);
   // Decode any brush masks once up-front (PNG decode is async). Linear and
@@ -501,6 +516,111 @@ const applyAdjustments = async (pipeline: sharp.Sharp, params: AdjustParameters)
 
   return sharp(out, { raw: { width, height, channels } });
 };
+
+// Tone v2 (see utils/tone-v2.ts): white balance and exposure as v1, then local highlights/
+// shadows on an edge-aware base layer and whites/blacks/contrast on perceptual lightness,
+// then saturation as v1, then masks (v1 maths), then gamut compression instead of clipping.
+export const applyAdjustmentsV2Raw = async (
+  data: Buffer,
+  width: number,
+  height: number,
+  channels: number,
+  params: AdjustParameters,
+): Promise<Buffer> => {
+  const tone = {
+    highlights: params.highlights,
+    shadows: params.shadows,
+    whitePoint: params.whitePoint,
+    blackPoint: params.blackPoint,
+    contrast: params.contrast,
+  };
+  // White balance and exposure only; tone and saturation come separately in v2.
+  const light = precomputeSliders({ ...params, highlights: 0, shadows: 0, whitePoint: 0, blackPoint: 0, contrast: 0, saturation: 0 });
+  const satMult = 1 + params.saturation;
+  const toneActive = isToneActive(tone);
+
+  const rawMasks = params.masks ?? [];
+  const decodedBrushBuffers = await Promise.all(
+    rawMasks.map((m) => (m.kind === LocalMaskKind.Brush ? decodeBrushMask(m.mask) : Promise.resolve(null))),
+  );
+  const masks = rawMasks
+    .map((m, i) => precomputeMask(m, width, height, decodedBrushBuffers[i]))
+    .filter((m) => m.sliders.active);
+
+  const pixel = { r: 0, g: 0, b: 0 };
+  const lit = (i: number) => {
+    pixel.r = SRGB_TO_LINEAR_LUT[data[i]];
+    pixel.g = SRGB_TO_LINEAR_LUT[data[i + 1]];
+    pixel.b = SRGB_TO_LINEAR_LUT[data[i + 2]];
+    if (light.active) {
+      const adj = applyPrecomputedSliders(pixel.r, pixel.g, pixel.b, light);
+      pixel.r = adj.r;
+      pixel.g = adj.g;
+      pixel.b = adj.b;
+    }
+  };
+
+  // Pass 1: lightness of every source pixel, for the base layer.
+  let lightness: Float32Array | undefined;
+  let map: ReturnType<typeof baseMapFromGrid> | undefined;
+  if (toneActive) {
+    lightness = new Float32Array(width * height);
+    for (let i = 0, p = 0; i < data.length; i += channels, p++) {
+      lightness[p] = encodeLightness(
+        luminance(SRGB_TO_LINEAR_LUT[data[i]], SRGB_TO_LINEAR_LUT[data[i + 1]], SRGB_TO_LINEAR_LUT[data[i + 2]]),
+      );
+    }
+    const { gw, gh } = gridSize(width, height);
+    map = baseMapFromGrid(downsample(lightness, width, height, gw, gh), gw, gh, width, height);
+  }
+
+  // Pass 2: everything.
+  const out = Buffer.alloc(data.length);
+  for (let i = 0, p = 0; i < data.length; i += channels, p++) {
+    const x = p % width;
+    const y = Math.trunc(p / width);
+    lit(i);
+    if (map && lightness) {
+      applyTone(pixel, exposedBase(baseAt(map, x, y, lightness[p]), light.exposureMult), tone);
+    }
+    if (satMult !== 1) {
+      const yl = luminance(pixel.r, pixel.g, pixel.b);
+      pixel.r = yl + (pixel.r - yl) * satMult;
+      pixel.g = yl + (pixel.g - yl) * satMult;
+      pixel.b = yl + (pixel.b - yl) * satMult;
+    }
+    for (const mask of masks) {
+      let w = mask.weight(x, y);
+      if (w > 0 && mask.hasLumGate) {
+        const yLin = luminance(pixel.r, pixel.g, pixel.b);
+        w *= lumKey(Math.min(1, Math.max(0, yLin)), mask.lumLow, mask.lumHigh, mask.lumFeather);
+      }
+      if (w > 0) {
+        const adj = applyPrecomputedSliders(pixel.r, pixel.g, pixel.b, mask.sliders);
+        pixel.r += (adj.r - pixel.r) * w;
+        pixel.g += (adj.g - pixel.g) * w;
+        pixel.b += (adj.b - pixel.b) * w;
+      }
+    }
+    compressGamut(pixel);
+    out[i] = linearToSrgb8(pixel.r);
+    out[i + 1] = linearToSrgb8(pixel.g);
+    out[i + 2] = linearToSrgb8(pixel.b);
+    if (channels === 4) {
+      out[i + 3] = data[i + 3];
+    }
+  }
+  return out;
+};
+
+const applyAdjustmentsV2 = async (
+  data: Buffer,
+  width: number,
+  height: number,
+  channels: sharp.Channels,
+  params: AdjustParameters,
+): Promise<sharp.Sharp> =>
+  sharp(await applyAdjustmentsV2Raw(data, width, height, channels, params), { raw: { width, height, channels } });
 
 // Catmull-Rom cubic kernel (B=0, C=0.5). Sharp without ringing for smooth
 // gradients, which is the dominant content type for typical lens corrections.

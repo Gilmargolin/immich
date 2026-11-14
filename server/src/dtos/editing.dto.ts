@@ -1,4 +1,4 @@
-import { ApiExtraModels, ApiProperty, getSchemaPath } from '@nestjs/swagger';
+import { ApiExtraModels, ApiProperty, ApiPropertyOptional, getSchemaPath } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
@@ -416,6 +416,16 @@ export type LocalMask = LinearMask | RadialMask | BrushMask;
 
 @ApiExtraModels(LinearMask, RadialMask, BrushMask)
 export class AdjustParameters extends AdjustmentSliders {
+  // Fork-custom: which tone maths renders the sliders. 2 = local highlights/shadows with an
+  // edge-aware base layer, whites/blacks/contrast on perceptual lightness (see utils/tone-v2.ts).
+  // Absent or 1 = the original v1 maths, so existing edits keep their look.
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(2)
+  @ApiPropertyOptional({ description: 'Tone maths version (1 = original, 2 = local highlights/shadows)', minimum: 1, maximum: 2 })
+  toneVersion?: number;
+
   @IsOptional()
   @IsArray()
   @ArrayMaxSize(8)
