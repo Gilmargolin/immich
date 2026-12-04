@@ -33,7 +33,7 @@ import {
   AssetSubjectDetectionResponseDto,
   SubjectRole,
 } from 'src/dtos/editing.dto';
-import { IdentifyResponseDto, IdentifyResultDto } from 'src/dtos/identify.dto';
+import { IdentifyGroupDto, IdentifyResponseDto, IdentifyResultDto } from 'src/dtos/identify.dto';
 import { AssetOcrResponseDto } from 'src/dtos/ocr.dto';
 import {
   AssetFileType,
@@ -86,7 +86,13 @@ export class AssetService extends BaseService {
     const password = process.env.INAT_PASSWORD;
 
     if (clientId && clientSecret && login && password) {
-      const body = new URLSearchParams({ grant_type: 'password', client_id: clientId, client_secret: clientSecret, username: login, password });
+      const body = new URLSearchParams({
+        grant_type: 'password',
+        client_id: clientId,
+        client_secret: clientSecret,
+        username: login,
+        password,
+      });
       const oauthResp = await fetch('https://www.inaturalist.org/oauth/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
@@ -110,10 +116,14 @@ export class AssetService extends BaseService {
         this.inatTokenExpiry = expiry;
         return this.inatToken;
       }
-      throw new BadRequestException('iNaturalist token expired. Run ~/Cursor/inat-refresh.sh on your Mac to get a new one.');
+      throw new BadRequestException(
+        'iNaturalist token expired. Run ~/Cursor/inat-refresh.sh on your Mac to get a new one.',
+      );
     }
 
-    throw new BadRequestException('iNaturalist not configured. Set INAT_CLIENT_ID, INAT_CLIENT_SECRET, INAT_USERNAME, and INAT_PASSWORD in the server environment.');
+    throw new BadRequestException(
+      'iNaturalist not configured. Set INAT_CLIENT_ID, INAT_CLIENT_SECRET, INAT_USERNAME, and INAT_PASSWORD in the server environment.',
+    );
   }
 
   async getStatistics(auth: AuthDto, dto: AssetStatsDto) {
@@ -498,6 +508,21 @@ export class AssetService extends BaseService {
     const formData = new FormData();
     formData.append('image', new Blob([new Uint8Array(fileBuffer)], { type: 'image/jpeg' }));
 
+    // Where and when it was taken: iNaturalist then favours what lives there at that time of year.
+    // Without it, a North American hawk can come back as a Madagascar Buzzard.
+    const details = await this.assetRepository.getById(id, { exifInfo: true });
+    const latitude = details?.exifInfo?.latitude;
+    const longitude = details?.exifInfo?.longitude;
+    const located = typeof latitude === 'number' && typeof longitude === 'number';
+    if (located) {
+      formData.append('lat', String(latitude));
+      formData.append('lng', String(longitude));
+    }
+    const takenAt = details?.localDateTime ?? details?.fileCreatedAt;
+    if (takenAt) {
+      formData.append('observed_on', new Date(takenAt).toISOString().slice(0, 10));
+    }
+
     const response = await fetch('https://api.inaturalist.org/v1/computervision/score_image', {
       method: 'POST',
       headers: { Authorization: `Bearer ${inatToken}` },
@@ -509,6 +534,7 @@ export class AssetService extends BaseService {
     }
 
     const data = (await response.json()) as {
+      common_ancestor?: { score: number; taxon: { name: string; preferred_common_name?: string } };
       results: Array<{
         combined_score: number;
         taxon: {
@@ -530,11 +556,22 @@ export class AssetService extends BaseService {
       photoUrl: r.taxon.default_photo?.medium_url ?? null,
     }));
 
+    const ancestor = data.common_ancestor;
+    const commonAncestor: IdentifyGroupDto | null = ancestor?.taxon
+      ? {
+          scientificName: ancestor.taxon.name,
+          commonName: ancestor.taxon.preferred_common_name ?? null,
+          score: ancestor.score,
+        }
+      : null;
+
     if (results.length > 0) {
-      await this.assetRepository.upsertMetadata(id, [{ key: AssetMetadataKey.Species, value: results[0] }]);
+      await this.assetRepository.upsertMetadata(id, [
+        { key: AssetMetadataKey.Species, value: { ...results[0], located, ancestor: commonAncestor } },
+      ]);
     }
 
-    return { results };
+    return { results, located, commonAncestor };
   }
 
   async upsertBulkMetadata(auth: AuthDto, dto: AssetMetadataBulkUpsertDto): Promise<AssetMetadataBulkResponseDto[]> {
