@@ -196,7 +196,7 @@ export class AssetController {
   }
 
   @Post(':id/identify')
-  @Authenticated({ permission: Permission.AssetRead })
+  @Authenticated({ permission: Permission.AssetUpdate })
   @Endpoint({
     summary: 'Identify subject in asset',
     description: 'Use iNaturalist to identify plants, animals, birds, and other organisms in an image. Returns up to 5 candidate taxa with Wikipedia links. Stores the top result in asset metadata.',

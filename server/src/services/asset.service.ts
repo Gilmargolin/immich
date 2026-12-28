@@ -495,7 +495,9 @@ export class AssetService extends BaseService {
   }
 
   async identifySubject(auth: AuthDto, id: string): Promise<IdentifyResponseDto> {
-    await this.requireAccess({ auth, permission: Permission.AssetRead, ids: [id] });
+    // Owner only: this sends the photo, its place and its date to iNaturalist and saves the result on
+    // the asset, so someone who can merely view it (shared album, partner) must not trigger it.
+    await this.requireAccess({ auth, permission: Permission.AssetUpdate, ids: [id] });
 
     const asset = await this.assetJobRepository.getForOcr(id);
     if (!asset?.previewFile) {
