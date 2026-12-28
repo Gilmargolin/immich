@@ -1,3 +1,4 @@
+import { BadRequestException } from '@nestjs/common';
 import { AssetMetadataKey } from 'src/enum';
 import { AssetService } from 'src/services/asset.service';
 import { authStub } from 'test/fixtures/auth.stub';
@@ -85,5 +86,16 @@ describe('AssetService.identifySubject', () => {
     expect(mocks.asset.upsertMetadata).toHaveBeenCalledWith('asset-1', [
       { key: AssetMetadataKey.Species, value: expect.objectContaining({ located: false }) },
     ]);
+  });
+
+  it('sends nothing for a photo someone else shared', async () => {
+    mocks.access.asset.checkOwnerAccess.mockResolvedValue(new Set());
+    mocks.access.asset.checkAlbumAccess.mockResolvedValue(new Set(['asset-1']));
+    mocks.access.asset.checkPartnerAccess.mockResolvedValue(new Set(['asset-1']));
+
+    await expect(sut.identifySubject(authStub.user1, 'asset-1')).rejects.toBeInstanceOf(BadRequestException);
+
+    expect(fetch).not.toHaveBeenCalled();
+    expect(mocks.asset.upsertMetadata).not.toHaveBeenCalled();
   });
 });
